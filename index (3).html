@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<title>Deteksi Tangan</title>
+<style>
+  :root { --ink:#0b0f14; --dock:#121821; --line:#243041; --text:#e9eef5; --mute:#8b98ab; --accent:#7cf0c8; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { height:100%; margin:0; background:var(--ink); color:var(--text);
+    font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; padding-top:env(safe-area-inset-top,0px); }
+  #stage { position:relative; flex:1; min-height:0; overflow:hidden; background:#000; }
+  #cam { width:100%; height:100%; object-fit:contain; display:block; }
+  #vid { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+  .chip { background:rgba(11,15,20,.74); border:1px solid var(--line); border-radius:999px; padding:4px 11px; font-size:13px; font-variant-numeric:tabular-nums; }
+  #hud { position:absolute; left:10px; top:10px; display:flex; flex-direction:column; gap:6px; align-items:flex-start; max-width:55%; }
+  #v3 { position:absolute; right:10px; top:10px; width:min(42vw,200px); aspect-ratio:1; display:none;
+    background:rgba(11,15,20,.8); border:1px solid var(--line); border-radius:12px; touch-action:none; }
+  #hands { position:absolute; left:10px; right:10px; bottom:10px; display:flex; flex-direction:column; gap:6px; pointer-events:none; }
+  .hand { pointer-events:auto; background:rgba(11,15,20,.8); border:1px solid var(--line); border-radius:12px;
+    padding:8px 12px; display:flex; justify-content:space-between; align-items:center; gap:4px 14px; flex-wrap:wrap; }
+  .fingers { display:flex; gap:4px 10px; flex-wrap:wrap; font-size:12.5px; }
+  #dock { display:flex; gap:8px; padding:10px 10px calc(10px + env(safe-area-inset-bottom,0px)); background:var(--dock); border-top:1px solid var(--line); }
+  #dock button { flex:1; font:inherit; font-weight:600; padding:13px 6px; border-radius:12px; border:1px solid var(--line);
+    background:#1a2230; color:var(--text); transition:background .15s, transform .1s; }
+  #dock button:active { transform:scale(.97); }
+  #dock button.primary { background:var(--accent); color:#05241b; border-color:transparent; }
+  #dock button.on { background:#ffd166; color:#2b2100; border-color:transparent; }
+  #dock button.off { opacity:.45; }
+  #dock button:disabled { opacity:.6; }
+  button:focus-visible { outline:3px solid #ffd166; outline-offset:2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="cam" width="640" height="480"></canvas>
+    <video id="vid" autoplay playsinline muted></video>
+    <div id="hud"><span class="chip" id="fps">siap</span><span class="chip" id="note" hidden></span></div>
+    <canvas id="v3" width="360" height="360"></canvas>
+    <div id="hands"><div class="hand"><span style="color:var(--mute)">Tekan Mulai, lalu izinkan kamera</span></div></div>
+  </div>
+  <div id="dock">
+    <button id="start" class="primary">Mulai</button>
+    <button id="flip">Putar kamera</button>
+    <button id="torch" class="off">Senter</button>
+    <button id="b3d">3D</button>
+  </div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const $ = id => document.getElementById(id);
+const vid = $("vid"), cam = $("cam"), ctx = cam.getContext("2d"), c3 = $("v3"), x3 = c3.getContext("2d");
+const handsEl = $("hands"), fpsEl = $("fps"), noteEl = $("note");
+const btn = { start:$("start"), flip:$("flip"), torch:$("torch"), b3d:$("b3d") };
+
+const FINGERS = [
+  { n:"Jempol",     c:"#ffb454", ids:[1,2,3,4] },
+  { n:"Telunjuk",   c:"#8be37f", ids:[5,6,7,8] },
+  { n:"Tengah",     c:"#5fd0ff", ids:[9,10,11,12] },
+  { n:"Manis",      c:"#8f9bff", ids:[13,14,15,16] },
+  { n:"Kelingking", c:"#ff7fc0", ids:[17,18,19,20] }
+];
+const PALM = [[0,1],[0,5],[5,9],[9,13],[13,17],[0,17]];
+
+let landmarker = null, stream = null, track = null, facing = "user", running = false;
+let torchOn = false, torchOk = false, flipLR = false, show3D = false, yaw = 0, pitch = 0;
+let lastTs = 0, lastVT = -1, frames = 0, fpsT = performance.now(), detMs = 0, lastHud = 0, hinted = false;
+
+/* Filter One Euro: menghaluskan getaran tanpa menambah jeda saat tangan bergerak cepat */
+class OneEuro {
+  constructor(minCut = 1.5, beta = 10) { this.mc = minCut; this.b = beta; this.x = null; this.dx = 0; this.t = 0; }
+  a(cut, dt) { const r = 2 * Math.PI * cut * dt; return r / (r + 1); }
+  f(v, t) {
+    if (this.x === null) { this.x = v; this.t = t; return v; }
+    const dt = Math.max((t - this.t) / 1000, 0.001); this.t = t;
+    this.dx += this.a(1, dt) * ((v - this.x) / dt - this.dx);
+    this.x += this.a(this.mc + this.b * Math.abs(this.dx), dt) * (v - this.x);
+    return this.x;
+  }
+}
+const filt = {};
+function smooth(key, pts, t, beta) {
+  const f = filt[key] || (filt[key] = pts.map(() => [new OneEuro(1.5, beta), new OneEuro(1.5, beta), new OneEuro(1.5, beta)]));
+  return pts.map((p, i) => ({ x: f[i][0].f(p.x, t), y: f[i][1].f(p.y, t), z: f[i][2].f(p.z, t) }));
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+function fingerStates(w) {
+  const s = [dist(w[4], w[17]) > dist(w[3], w[17]) * 1.05];
+  [[8,6],[12,10],[16,14],[20,18]].forEach(([t, p]) => s.push(dist(w[t], w[0]) > dist(w[p], w[0]) * 1.1));
+  return s;
+}
+/* Telapak atau punggung tangan, dari arah putaran titik pergelangan, telunjuk, kelingking */
+function pose(l, label) {
+  const ax = l[5].x - l[0].x, ay = l[5].y - l[0].y, bx = l[17].x - l[0].x, by = l[17].y - l[0].y;
+  const cr = ax * by - ay * bx;
+  const right = (label === "Left") !== flipLR;  // input kamera tidak dicerminkan, jadi label dibalik
+  if (Math.abs(cr) < 0.003) return { right, text: "menyamping" };
+  return { right, text: (right ? cr < 0 : cr > 0) ? "telapak ke kamera" : "punggung tangan ke kamera" };
+}
+
+function note(msg, ms = 4000) {
+  noteEl.textContent = msg; noteEl.hidden = false;
+  clearTimeout(note.t); note.t = setTimeout(() => noteEl.hidden = true, ms);
+}
+
+/* Gambar tangan 2D di atas frame yang sama dengan yang dianalisis (selalu sinkron) */
+function drawHand(l) {
+  const W = cam.width, H = cam.height;
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(233,238,245,.55)"; ctx.lineWidth = Math.max(2, W / 200);
+  ctx.beginPath();
+  PALM.forEach(([a, b]) => { ctx.moveTo(l[a].x * W, l[a].y * H); ctx.lineTo(l[b].x * W, l[b].y * H); });
+  ctx.stroke();
+  FINGERS.forEach(f => {
+    ctx.strokeStyle = f.c; ctx.lineWidth = Math.max(3, W / 140);
+    ctx.beginPath();
+    f.ids.forEach((id, i) => i ? ctx.lineTo(l[id].x * W, l[id].y * H) : ctx.moveTo(l[id].x * W, l[id].y * H));
+    ctx.stroke();
+  });
+  for (let i = 0; i < 21; i++) {
+    const r = Math.max(2.5, Math.min(9, 4.5 - l[i].z * 28)) * (W / 480);  // lebih dekat = lebih besar
+    ctx.fillStyle = i === 0 ? "#fff" : (i % 4 === 0 && i > 0 ? "#fff" : "#10151d");
+    ctx.beginPath(); ctx.arc(l[i].x * W, l[i].y * H, r, 0, 6.2832); ctx.fill();
+    ctx.strokeStyle = FINGERS[i ? Math.floor((i - 1) / 4) : 0].c; ctx.lineWidth = 2; ctx.stroke();
+  }
+}
+
+/* Tampilan 3D dari koordinat dunia (meter), bisa diputar dengan geser jari */
+function render3D(worlds) {
+  const W = c3.width; x3.clearRect(0, 0, W, W);
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(pitch), sx = Math.sin(pitch), mirror = facing === "user";
+  worlds.forEach((w, i) => {
+    const off = worlds.length > 1 ? (i ? 0.11 : -0.11) : 0;
+    const P = w.map(p => {
+      const x = (mirror ? -p.x : p.x) + off, y = p.y, z = p.z;
+      const x1 = x * cy + z * sy, z1 = -x * sy + z * cy, y1 = y * cx - z1 * sx, z2 = y * sx + z1 * cx;
+      const s = W * 1.4 / (0.5 + z2);
+      return { x: W / 2 + x1 * s, y: W / 2 + y1 * s, z: z2 };
+    });
+    x3.lineCap = "round"; x3.lineWidth = 5;
+    x3.strokeStyle = "rgba(233,238,245,.5)"; x3.beginPath();
+    PALM.forEach(([a, b]) => { x3.moveTo(P[a].x, P[a].y); x3.lineTo(P[b].x, P[b].y); }); x3.stroke();
+    FINGERS.forEach(f => {
+      x3.strokeStyle = f.c; x3.beginPath();
+      f.ids.forEach((id, k) => k ? x3.lineTo(P[id].x, P[id].y) : x3.moveTo(P[id].x, P[id].y)); x3.stroke();
+    });
+    P.forEach(p => { x3.fillStyle = "#fff"; x3.beginPath(); x3.arc(p.x, p.y, Math.max(2.5, Math.min(8, 5 - p.z * 40)), 0, 6.2832); x3.fill(); });
+  });
+}
+
+function cards(info) {
+  if (!info.length) {
+    handsEl.innerHTML = '<div class="hand"><span style="color:var(--mute)">Arahkan tangan ke kamera</span></div>'; return;
+  }
+  handsEl.innerHTML = info.map(h =>
+    `<div class="hand"><span><b>Tangan ${h.right ? "kanan" : "kiri"}</b> · ${h.text}</span>
+     <span class="fingers">${FINGERS.map((f, i) => `<span style="color:${h.s[i] ? f.c : "#566173"}">${h.s[i] ? "●" : "○"} ${f.n}</span>`).join("")}</span></div>`
+  ).join("");
+}
+
+function tick() {
+  if (!running) return;
+  if (vid.readyState >= 2 && vid.currentTime !== lastVT) {
+    lastVT = vid.currentTime;
+    const t0 = performance.now(), ts = Math.max(t0, lastTs + 1); lastTs = ts;
+    const r = landmarker.detectForVideo(vid, ts);
+    detMs += (performance.now() - t0 - detMs) * 0.2;
+    ctx.drawImage(vid, 0, 0, cam.width, cam.height);
+
+    const info = [], worlds = [];
+    r.landmarks.forEach((raw, i) => {
+      const l = smooth("n" + i, raw, ts, 10);
+      const w = smooth("w" + i, r.worldLandmarks[i], ts, 40);
+      drawHand(l); worlds.push(w);
+      info.push({ ...pose(l, r.handedness[i][0].categoryName), s: fingerStates(w) });
+    });
+    for (let i = r.landmarks.length; i < 2; i++) { delete filt["n" + i]; delete filt["w" + i]; }
+    if (show3D) render3D(worlds);
+
+    frames++;
+    if (ts - lastHud > 200) { lastHud = ts; cards(info); if (info.length && !hinted) { hinted = true; note("Kiri dan kanan terbalik? Ketuk kartu tangan."); } }
+    if (ts - fpsT > 500) { fpsEl.textContent = `${Math.round(frames * 1000 / (ts - fpsT))} fps · ${detMs.toFixed(0)} ms`; frames = 0; fpsT = ts; }
+  }
+  vid.requestVideoFrameCallback ? vid.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
+}
+
+async function loadModel() {
+  fpsEl.textContent = "memuat model...";
+  const fileset = await FilesetResolver.forVisionTasks(WASM);
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      landmarker = await HandLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: 2,
+        minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5
+      });
+      return;
+    } catch (e) { if (delegate === "CPU") throw e; }
+  }
+}
+
+function refreshTorch() {
+  const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+  torchOk = !!caps.torch;
+  btn.torch.classList.toggle("off", !torchOk);
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  torchOn = false; btn.torch.classList.remove("on");
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } }, audio: false
+  });
+  track = stream.getVideoTracks()[0];
+  vid.srcObject = stream; await vid.play();
+  cam.width = vid.videoWidth; cam.height = vid.videoHeight;
+  cam.style.transform = facing === "user" ? "scaleX(-1)" : "none";
+  lastVT = -1;
+  refreshTorch(); setTimeout(refreshTorch, 600);
+}
+
+async function start() {
+  try {
+    btn.start.disabled = true;
+    if (!landmarker) await loadModel();
+    await openCamera();
+    btn.start.textContent = "Berjalan";
+    if (!running) { running = true; tick(); }
+  } catch (e) {
+    btn.start.disabled = false;
+    fpsEl.textContent = "gagal";
+    note("Gagal: " + e.message + " (butuh https dan izin kamera)", 8000);
+  }
+}
+
+btn.start.addEventListener("click", start);
+btn.flip.addEventListener("click", () => { facing = facing === "user" ? "environment" : "user"; if (running) openCamera().catch(e => note("Gagal: " + e.message)); });
+btn.torch.addEventListener("click", async () => {
+  if (!torchOk) { note("Senter hanya ada di kamera belakang (Chrome Android). Tekan Putar kamera dulu.", 5000); return; }
+  try { await track.applyConstraints({ advanced: [{ torch: !torchOn }] }); torchOn = !torchOn; btn.torch.classList.toggle("on", torchOn); }
+  catch (e) { note("Senter gagal: " + e.message); }
+});
+btn.b3d.addEventListener("click", () => {
+  show3D = !show3D; c3.style.display = show3D ? "block" : "none"; btn.b3d.classList.toggle("on", show3D);
+  if (show3D) note("Geser di kotak 3D untuk memutar", 3000);
+});
+handsEl.addEventListener("click", e => { if (e.target.closest(".hand b")) return; if (e.target.closest(".hand")) { flipLR = !flipLR; note("Kiri dan kanan ditukar"); } });
+
+let drag = null;
+c3.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; c3.setPointerCapture(e.pointerId); });
+c3.addEventListener("pointermove", e => { if (!drag) return; yaw += (e.clientX - drag.x) * 0.012; pitch += (e.clientY - drag.y) * 0.012; drag = { x: e.clientX, y: e.clientY }; });
+c3.addEventListener("pointerup", () => drag = null);
+c3.addEventListener("dblclick", () => { yaw = 0; pitch = 0; });
+</script>
+</body>
+</html>
